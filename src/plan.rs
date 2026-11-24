@@ -112,7 +112,15 @@ pub fn build_plan(
     opts: PlanOptions,
     hash_progress: Option<&Sender<HashProgress>>,
 ) -> Result<Plan> {
-    files.sort_by(|a, b| a.name.cmp(&b.name));
+    files.sort_by(|a, b| {
+        // Sort by date first, then by name within same date
+        match (&a.date, &b.date) {
+            (Some(da), Some(db)) => da.cmp(db).then(a.name.cmp(&b.name)),
+            (None, None) => a.name.cmp(&b.name),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+        }
+    });
     let to_hash = select_to_hash(&files, index);
     let hashes = hash_selected(&files, &to_hash, hash_progress);
 
