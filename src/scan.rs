@@ -6,7 +6,7 @@ use anyhow::Result;
 use jiff::civil::Date;
 use walkdir::WalkDir;
 
-use crate::media::{is_apple_double, is_hidden, MediaType};
+use crate::media::{is_apple_double, is_hidden, is_thumbnail_dir, MediaType};
 
 /// A media file found on the card, before any dedup or planning.
 #[derive(Debug, Clone)]
@@ -19,15 +19,19 @@ pub struct MediaFile {
 }
 
 /// Walk a source root and collect every supported media file.
-/// Hidden folders (.Trashes, Spotlight, AppleDouble) are skipped.
+/// Hidden folders (.Trashes, Spotlight, AppleDouble) and camera video
+/// thumbnail folders (`THMBNL`) are skipped.
 pub fn scan_source(root: &Path) -> Result<Vec<MediaFile>> {
     let mut files = Vec::new();
     for entry in WalkDir::new(root)
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
-            e.depth() == 0
-                || !is_hidden(e.path().strip_prefix(root).unwrap_or(e.path()))
+            if e.depth() == 0 {
+                return true;
+            }
+            let rel = e.path().strip_prefix(root).unwrap_or(e.path());
+            !is_hidden(rel) && !is_thumbnail_dir(rel)
         })
         .filter_map(|e| e.ok())
     {
@@ -144,6 +148,9 @@ mod tests {
         let trashes = card.path().join(".Trashes");
         std::fs::create_dir_all(&trashes).unwrap();
         std::fs::write(trashes.join("x.MP4"), "junk").unwrap();
+        let thmbnl = card.path().join("PRIVATE/M4ROOT/THMBNL");
+        std::fs::create_dir_all(&thmbnl).unwrap();
+        std::fs::write(thmbnl.join("C0001T01.JPG"), "thumb").unwrap();
 
         let files = scan_source(card.path()).unwrap();
         let mut names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();

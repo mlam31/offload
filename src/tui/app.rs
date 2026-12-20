@@ -185,7 +185,7 @@ fn source_lines(source: Option<&SourceInfo>) -> Vec<Line<'static>> {
     match source {
         Some(src) => vec![
             Line::from(vec![
-                Span::styled("Card detected: ", Style::default().fg(Color::Green)),
+                Span::styled("Source: ", Style::default().fg(Color::Green)),
                 Span::raw(src.root.to_string_lossy().into_owned()),
             ]),
             Line::from(format!(
@@ -195,7 +195,7 @@ fn source_lines(source: Option<&SourceInfo>) -> Vec<Line<'static>> {
             )),
         ],
         None => vec![Line::from(Span::styled(
-            "No camera card detected. Connect the SD card, or browse and pick any folder as source manually later.",
+            "No source detected. Connect the SD card to auto-detect, or browse to a folder and press s.",
             Style::default().fg(Color::Yellow),
         ))],
     }
@@ -232,6 +232,10 @@ fn settings_lines(app: &App) -> Vec<Line<'static>> {
         Line::from(""),
         Line::from(Span::styled(
             "Keys: Enter on expanded folder = set destination",
+            Style::default().fg(Color::DarkGray),
+        )),
+        Line::from(Span::styled(
+            "      s on a folder = set source (any folder, not just cards)",
             Style::default().fg(Color::DarkGray),
         )),
         Line::from(Span::styled(

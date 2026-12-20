@@ -89,9 +89,16 @@ struct SharedState {
     index: crate::config::Index,
     index_path: std::path::PathBuf,
     progress: Progress,
+    in_flight_bytes: u64,
     summary: Summary,
     consecutive_errors: usize,
     aborted: bool,
+}
+
+fn snapshot_progress(st: &SharedState) -> Progress {
+    let mut p = st.progress.clone();
+    p.copied_bytes = st.progress.copied_bytes.saturating_add(st.in_flight_bytes);
+    p
 }
 
 fn worker_count() -> usize {
@@ -124,6 +131,7 @@ fn run_copies_parallel(
         index,
         index_path,
         progress,
+        in_flight_bytes: 0,
         summary,
         consecutive_errors: 0,
         aborted: false,
@@ -172,21 +180,47 @@ fn worker_loop(
         {
             let mut st = state.lock().unwrap();
             st.progress.current = f.original_name.clone();
-            let _ = tx.send(st.progress.clone());
+            let _ = tx.send(snapshot_progress(&st));
         }
 
         let Action::Copy { dest } = &f.action else {
             unreachable!()
         };
-        match copy_one(&f.source, dest, f.hash.as_deref()) {
+
+        const PROGRESS_STEP_BYTES: u64 = 4 * 1024 * 1024;
+        let mut reported_for_file = 0u64;
+        let progress_tx = tx.clone();
+
+        match copy_one(
+            &f.source,
+            dest,
+            f.hash.as_deref(),
+            Some(&mut |written| {
+                // Track per-file deltas inside SharedState so concurrent workers
+                // never overwrite newer totals with a stale snapshot.
+                // Never report the final bytes here; record_outcome_state owns the
+                // completed-file jump so we never double-count.
+                if written < f.size && written - reported_for_file >= PROGRESS_STEP_BYTES {
+                    let delta = written - reported_for_file;
+                    reported_for_file = written;
+                    let mut st = state.lock().unwrap();
+                    st.in_flight_bytes = st.in_flight_bytes.saturating_add(delta);
+                    let mut p = snapshot_progress(&st);
+                    p.current = f.original_name.clone();
+                    let _ = progress_tx.send(p);
+                }
+            }),
+        ) {
             Ok(outcome) => {
                 let mut st = state.lock().unwrap();
+                st.in_flight_bytes = st.in_flight_bytes.saturating_sub(reported_for_file);
                 st.consecutive_errors = 0;
                 record_outcome_state(outcome, f, dest, &mut st);
-                let _ = tx.send(st.progress.clone());
+                let _ = tx.send(snapshot_progress(&st));
             }
             Err(e) => {
                 let mut st = state.lock().unwrap();
+                st.in_flight_bytes = st.in_flight_bytes.saturating_sub(reported_for_file);
                 st.summary
                     .errors
                     .push(format!("{}: {e:#}", f.original_name));
@@ -195,7 +229,7 @@ fn worker_loop(
                     st.summary.errors.push(DEST_UNRESPONSIVE.to_string());
                     st.aborted = true;
                 }
-                let _ = tx.send(st.progress.clone());
+                let _ = tx.send(snapshot_progress(&st));
             }
         }
     }
@@ -262,7 +296,12 @@ enum Outcome {
     AlreadyThere(Option<String>),
 }
 
-fn copy_one(source: &Path, dest: &Path, expected_hash: Option<&str>) -> Result<Outcome> {
+fn copy_one(
+    source: &Path,
+    dest: &Path,
+    expected_hash: Option<&str>,
+    on_progress: Option<&mut dyn FnMut(u64)>,
+) -> Result<Outcome> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
@@ -284,13 +323,20 @@ fn copy_one(source: &Path, dest: &Path, expected_hash: Option<&str>) -> Result<O
         );
     }
 
-    let hash = stream_copy(source, dest, source_size)?;
+    let hash = stream_copy(source, dest, source_size, on_progress)?;
     Ok(Outcome::Copied(hash))
 }
 
-/// Streamed copy with inline hashing: one read pass for both. The copy is
-/// only "done" if the written length matches the source exactly.
-fn stream_copy(source: &Path, dest: &Path, source_size: u64) -> Result<String> {
+/// Streamed copy with inline hashing: one read pass for both. `on_progress`
+/// is called (throttled by the caller) with the number of bytes written so far
+/// for *this* file, so the UI can show a cumulative byte progress bar that
+/// advances mid-file instead of jumping file by file.
+fn stream_copy(
+    source: &Path,
+    dest: &Path,
+    source_size: u64,
+    mut on_progress: Option<&mut dyn FnMut(u64)>,
+) -> Result<String> {
     let source_file = fs::File::open(source)
         .with_context(|| format!("reading {}", source.display()))?;
     let mut reader = std::io::BufReader::with_capacity(1024 * 1024, source_file);
@@ -310,6 +356,9 @@ fn stream_copy(source: &Path, dest: &Path, source_size: u64) -> Result<String> {
             .with_context(|| format!("writing {}", dest.display()))?;
         hasher.update(&buf[..n]);
         written += n as u64;
+        if let Some(cb) = &mut on_progress {
+            cb(written);
+        }
     }
     writer.flush()?;
     drop(writer);
@@ -362,7 +411,7 @@ mod tests {
         std::fs::write(&source, "hello").unwrap();
         let dest = tmp.path().join("out").join("dst.jpg");
 
-        let outcome = copy_one(&source, &dest, None).unwrap();
+        let outcome = copy_one(&source, &dest, None, None).unwrap();
         match outcome {
             Outcome::Copied(hash) => {
                 assert_eq!(hash, crate::dedup::sha256_file(&source).unwrap());
@@ -381,7 +430,7 @@ mod tests {
         std::fs::write(&dest, "hello").unwrap();
 
         let hash = crate::dedup::sha256_file(&source).unwrap();
-        match copy_one(&source, &dest, Some(&hash)).unwrap() {
+        match copy_one(&source, &dest, Some(&hash), None).unwrap() {
             Outcome::AlreadyThere(known) => assert_eq!(known.as_deref(), Some(hash.as_str())),
             _ => panic!("expected AlreadyThere"),
         }
@@ -397,7 +446,7 @@ mod tests {
         let dest = tmp.path().join("dst.jpg");
         std::fs::write(&dest, "something else").unwrap();
 
-        let err = copy_one(&source, &dest, None).unwrap_err();
+        let err = copy_one(&source, &dest, None, None).unwrap_err();
         assert!(err.to_string().contains("refusing"), "{err}");
         assert_eq!(std::fs::read(&dest).unwrap(), b"something else");
     }
@@ -405,7 +454,12 @@ mod tests {
     #[test]
     fn copy_one_fails_when_source_is_missing() {
         let tmp = TempDir::new().unwrap();
-        let err = copy_one(&tmp.path().join("missing"), &tmp.path().join("dst.jpg"), None)
+        let err = copy_one(
+            &tmp.path().join("missing"),
+            &tmp.path().join("dst.jpg"),
+            None,
+            None,
+        )
             .unwrap_err();
         assert!(!err.to_string().is_empty());
     }
@@ -504,5 +558,72 @@ mod tests {
         assert!(summary.errors.iter().any(|e| e.contains("ABORTED")));
         assert!(summary.errors.len() < 30);
         assert!(summary.copied == 0 && !summary.cancelled);
+    }
+
+    #[test]
+    fn parallel_progress_is_monotonic_across_large_and_small_files() {
+        let tmp = TempDir::new().unwrap();
+        let mut files = Vec::new();
+
+        // One large file (> 12 MiB) to trigger multiple mid-file progress updates.
+        let large_src = tmp.path().join("C0001.MP4");
+        let large_bytes = vec![0x11u8; 13 * 1024 * 1024];
+        std::fs::write(&large_src, &large_bytes).unwrap();
+        files.push(planned_copy(
+            &large_src,
+            &tmp.path().join("out/C0001.MP4"),
+            large_bytes.len() as u64,
+            None,
+        ));
+
+        // Several smaller files that finish while the large file is in flight.
+        for i in 0..8 {
+            let src = tmp.path().join(format!("DSC0000{i}.JPG"));
+            let data = vec![0x22u8; 512 * 1024];
+            std::fs::write(&src, &data).unwrap();
+            files.push(planned_copy(
+                &src,
+                &tmp.path().join(format!("out/DSC0000{i}.JPG")),
+                data.len() as u64,
+                None,
+            ));
+        }
+
+        let plan = Plan { files };
+        let (tx, rx) = mpsc::channel();
+        let summary = run(
+            &plan,
+            &tmp.path().join("index.json"),
+            false,
+            &AtomicBool::new(false),
+            tx,
+        )
+        .unwrap();
+        assert_eq!(summary.copied, 9);
+        assert!(summary.errors.is_empty());
+
+        let mut max_bytes = 0u64;
+        let mut max_done = 0usize;
+        let mut updates = 0usize;
+        while let Ok(p) = rx.try_recv() {
+            updates += 1;
+            assert!(
+                p.copied_bytes >= max_bytes,
+                "copied_bytes went backwards: {} < {}",
+                p.copied_bytes,
+                max_bytes
+            );
+            assert!(
+                p.done_files >= max_done,
+                "done_files went backwards: {} < {}",
+                p.done_files,
+                max_done
+            );
+            max_bytes = p.copied_bytes;
+            max_done = p.done_files;
+        }
+        assert!(updates > 9, "expected mid-file progress updates, got {updates}");
+        assert_eq!(max_done, 9);
+        assert_eq!(max_bytes, summary.copied_bytes);
     }
 }

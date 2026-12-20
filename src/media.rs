@@ -43,6 +43,16 @@ pub fn is_apple_double(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// True if any component of the path is a camera video thumbnail directory
+/// (Sony stores clip preview JPEGs under `PRIVATE/M4ROOT/THMBNL/`).
+pub fn is_thumbnail_dir(path: &Path) -> bool {
+    path.components().any(|c| {
+        c.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case("THMBNL")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,5 +93,13 @@ mod tests {
         assert!(is_apple_double(Path::new("/x/._y.jpg")));
         assert!(!is_apple_double(Path::new("DSC01234.ARW")));
         assert!(!is_apple_double(PathBuf::from("/x").as_path()));
+    }
+
+    #[test]
+    fn is_thumbnail_dir_matches_case_insensitively() {
+        assert!(is_thumbnail_dir(Path::new("PRIVATE/M4ROOT/THMBNL")));
+        assert!(is_thumbnail_dir(Path::new("PRIVATE/M4ROOT/thmbnl/C0001T01.JPG")));
+        assert!(!is_thumbnail_dir(Path::new("DCIM/100MSDCF/DSC00001.JPG")));
+        assert!(!is_thumbnail_dir(Path::new("PRIVATE/M4ROOT/CLIP/C0001.MP4")));
     }
 }

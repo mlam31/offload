@@ -69,9 +69,10 @@ fn full_pipeline_copies_dedups_and_reindexes() {
     // Card junk that must not be picked up.
     write(&card.join("._DSC00001.ARW"), "junk");
     write(&card.join("MISC/notes.txt"), "not media");
+    write(&card.join("PRIVATE/M4ROOT/THMBNL/C0001T01.JPG"), "video-thumb");
 
     let files = scan_source(&card).unwrap();
-    assert_eq!(files.len(), 5, "hidden and non-media files are skipped");
+    assert_eq!(files.len(), 5, "hidden, thumbnail, and non-media files are skipped");
 
     // --- Plan: 4 unique contents to copy, the twin JPEG is an intra-batch dupe.
     let plan = build_plan(

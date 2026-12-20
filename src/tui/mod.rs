@@ -119,9 +119,43 @@ fn handle_browser_key(app: &mut App, key: KeyEvent) -> bool {
         KeyCode::Char('r') => app.rename = !app.rename,
         KeyCode::Char('f') => app.force = !app.force,
         KeyCode::Char('d') => app.dry_run = !app.dry_run,
+        KeyCode::Char('s') => set_source(app),
         _ => {}
     }
     false
+}
+
+/// Press `s` on a folder to use it as the import source. This is how you
+/// import from a non-card location (an external drive with raw files, a
+/// folder copied off the card, etc.). Camera cards are still detected
+/// automatically and take precedence until you press `s`.
+fn set_source(app: &mut App) {
+    let Some(sel) = app.tree.selected() else {
+        app.error = Some("Select a folder first, then press s.".into());
+        return;
+    };
+    if !sel.is_dir {
+        app.error = Some("Select a folder to use as the source.".into());
+        return;
+    }
+    match scan_source(&sel.path) {
+        Ok(files) if !files.is_empty() => {
+            app.source = Some(crate::detect::SourceInfo {
+                root: sel.path.clone(),
+                files,
+            });
+            // A new source invalidates the old destination/plan.
+            app.dest = None;
+            app.plan = None;
+            app.error = None;
+        }
+        Ok(_) => {
+            app.error = Some("No media files found in that folder.".into());
+        }
+        Err(e) => {
+            app.error = Some(format!("scan failed: {e:#}"));
+        }
+    }
 }
 
 /// Enter on a directory expands it; Enter on an already-expanded directory
@@ -195,7 +229,7 @@ fn set_destination(app: &mut App, path: PathBuf) {
 fn start_planning(app: &mut App) {
     let Some(dest) = app.dest.clone() else { return };
     let Some(src) = &app.source else {
-        app.error = Some("No source card detected — connect the SD card first.".into());
+        app.error = Some("No source set — press s on a folder, or connect the SD card.".into());
         return;
     };
 
@@ -429,6 +463,48 @@ mod tests {
         assert!(!is_quit(&key(KeyCode::Char('c'))));
         assert!(!is_quit(&key(KeyCode::Char('x'))));
         assert!(!is_quit(&key(KeyCode::Enter)));
+    }
+
+    #[test]
+    fn s_key_on_a_folder_sets_the_source() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let src_dir = tmp.path().join("my_card");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("DSC00001.JPG"), "test").unwrap();
+
+        let mut app = App::new(None, None);
+        let mut root = tree::Node::new(src_dir.clone(), true);
+        root.expand();
+        app.tree.roots = vec![root];
+        app.tree.cursor = 0;
+
+        // Press 's' on the selected folder.
+        handle_browser_key(&mut app, key(KeyCode::Char('s')));
+        assert!(app.source.is_some());
+        let src = app.source.unwrap();
+        assert_eq!(src.root, src_dir);
+        assert_eq!(src.total_count(), 1);
+        assert!(app.error.is_none());
+    }
+
+    #[test]
+    fn s_key_on_empty_folder_shows_error() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let src_dir = tmp.path().join("empty");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let mut app = App::new(None, None);
+        let mut root = tree::Node::new(src_dir, true);
+        root.expand();
+        app.tree.roots = vec![root];
+        app.tree.cursor = 0;
+
+        handle_browser_key(&mut app, key(KeyCode::Char('s')));
+        assert!(app.source.is_none());
+        assert_eq!(
+            app.error.as_deref(),
+            Some("No media files found in that folder.")
+        );
     }
 
     #[test]
